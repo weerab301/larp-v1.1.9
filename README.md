@@ -1,5 +1,14 @@
 # larp (Community Enhanced Fork)
 
+> **v1.1.9 (unofficial merge):** this repository is
+> [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) v1.1.8 (`33974a0`) with the
+> features of the original larp (`67a25de`) that the fork lacked merged back in: owned add-ons
+> (`LARP_OWNED`), the mouse cursor and hover-to-select on the game's menus, `bindings.ini`,
+> 1:1 mouse aim by default, the full `configure.cmd` setup with the game folder in `options.ini`,
+> SDL3 gamepads, and DLSS frame generation through Streamline when downloaded. The package
+> scripts are in [`packaging/v1.1.9`](packaging/v1.1.9); see its `README.txt`. Everything below
+> is the upstream fork's README. Not affiliated with or endorsed by the upstream maintainers.
+
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.

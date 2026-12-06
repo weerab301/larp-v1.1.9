@@ -128,6 +128,12 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because a menu of the title opened
+/// (`super::menumouse`); taken back when it closes.
+static MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+/// A menu was open at the last poll (`super::menumouse::menu_open`), for the
+/// same `WM_INPUT` fast path as [`MAP_OPEN_HINT`].
+static MENU_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -486,6 +492,32 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     }
 }
 
+/// The original larp's `bindings.ini` read as a controls.ini. Its button
+/// names (A, B, X, Y, LB, RB, LS, RS, LT, RT, Menu, View, DpadUp, MoveUp,
+/// ...) are names this file already takes; what differs:
+/// - `Sensitivity` there is stick deflection per cursor pixel (0.135 by
+///   default), not this file's multiplier (1.0): it is left out;
+/// - `InvertY` is `invert_y`;
+/// - `Sprint` there is its own key, which here presses A as the sprint
+///   binding does: added to A's keys, so A's own keys keep working.
+///
+/// `NativeAim`, `AimSensitivity` and `MenuMouse` are read by the launcher
+/// (`LARP_MOUSE_CAMERA`, `LARP_MOUSE_CAMERA_SENS`, `LARP_MENU_MOUSE`).
+fn from_bindings_ini(custom: &mut HashMap<String, String>) {
+    custom.remove("sensitivity");
+    if let Some(v) = custom.remove("inverty") {
+        custom.entry("invert_y".to_owned()).or_insert(v);
+    }
+    if let Some(sprint) = custom.remove("sprint") {
+        let a = match custom.get("a") {
+            Some(a) => format!("{a}, {sprint}"),
+            None => sprint,
+        };
+        custom.insert("a".to_owned(), a);
+    }
+    tracing::info!("controls: the original larp's bindings.ini read as controls.ini");
+}
+
 fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
@@ -742,11 +774,28 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
+        // Without a controls.ini: the original larp's bindings.ini
+        // (`LARP_MNK_BINDINGS`, else beside options.ini), its names read as
+        // the same buttons ([`from_bindings_ini`]).
+        if let Ok(explicit) = std::env::var("LARP_MNK_BINDINGS") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(root) = exe.parent().and_then(|p| p.parent())
+        {
+            candidates.push(root.join("bindings.ini"));
+        }
         let mut tried: Vec<String> = Vec::new();
         for path in &candidates {
             tried.push(path.display().to_string());
             if let Ok(text) = std::fs::read_to_string(path) {
                 custom = parse_ini_text(&text);
+                if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bindings.ini")) {
+                    from_bindings_ini(&mut custom);
+                }
                 raw_text = text;
                 loaded_path = Some(path.clone());
                 tracing::info!(
@@ -1293,17 +1342,63 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
+    } else if {
+        // The title's menus (`super::menumouse`): the same fast path, from
+        // the poll's menu hint.
+        let menu_hint_fresh = {
+            let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
+            last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
+        };
+        if message == wm::WM_INPUT
+            && CAPTURED.load(Ordering::Relaxed)
+            && menu_hint_fresh
+            && !MENU_OPEN_HINT.load(Ordering::Relaxed)
+        {
+            false
+        } else {
+            super::menumouse::menu_open().is_some()
+        }
+    } {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        // From the map back to a menu: still let go, taken back when the
+        // menu closes.
+        if MAP_RELEASED.swap(false, Ordering::Relaxed) {
+            MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if matches!(
+            message,
+            wm::WM_MOUSEMOVE
+                | wm::WM_LBUTTONDOWN
+                | wm::WM_LBUTTONUP
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_RBUTTONUP
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_XBUTTONUP
+                | wm::WM_MOUSEWHEEL
+        ) && !crate::settings::is_open()
+            && !REBIND_CAPTURING.load(Ordering::Relaxed)
+        {
+            super::menumouse::on_message(hwnd, message, wparam, lparam);
+            return false;
+        }
+    } else if (MAP_RELEASED.load(Ordering::Relaxed) || MENU_RELEASED.load(Ordering::Relaxed))
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !crate::settings::is_open()
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_RELEASED.store(false, Ordering::Relaxed);
+        super::menumouse::reset();
         set_capture(hwnd, true);
     }
 
     match message {
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_RELEASED.store(false, Ordering::Relaxed);
+            super::menumouse::reset();
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
@@ -1311,6 +1406,8 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_RELEASED.store(false, Ordering::Relaxed);
+                super::menumouse::reset();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -1652,7 +1749,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
-    MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
+    let map_open = crate::mapmouse::is_map_active();
+    let menu_open = !map_open && super::menumouse::menu_open().is_some();
+    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+    MENU_OPEN_HINT.store(menu_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
@@ -1736,6 +1836,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if map.left_trigger {
         left_trigger = 1.0;
     }
+    // The title's menus' clicks and wheel (`super::menumouse`).
+    if menu_open {
+        buttons |= super::menumouse::pad_buttons();
+    }
     if map.right_trigger {
         right_trigger = 1.0;
     }
@@ -1778,6 +1882,29 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn original_bindings_ini_reads_as_the_same_buttons() {
+        let raw = "Sensitivity = 0.135\nNativeAim = 1\nInvertY = 1\nSprint = Shift\nA = Enter\n\
+                   B = R, Backspace\nLB = Tab\nRT = Mouse1\nLT = Mouse2\nRS = Mouse3\nMoveUp = W\n";
+        let mut custom = parse_ini_text(raw);
+        from_bindings_ini(&mut custom);
+        // The original's stick scale is not this file's multiplier.
+        assert!(!custom.contains_key("sensitivity"));
+        assert_eq!(custom.get("invert_y").map(String::as_str), Some("1"));
+        let b = build_bindings(&custom);
+        let bits_of = |vk: u8| b.buttons.iter().filter(|(k, _)| *k == vk).fold(0, |v, (_, bit)| v | bit);
+        // Enter stays A; Sprint's Shift presses A too.
+        assert_ne!(bits_of(0x0D) & A, 0);
+        assert_ne!(bits_of(0x10) & A, 0);
+        assert_ne!(bits_of(b'R') & B, 0);
+        assert_ne!(bits_of(0x08) & B, 0);
+        assert_ne!(bits_of(0x09) & LEFT_SHOULDER, 0);
+        assert_ne!(bits_of(0x04) & RIGHT_STICK, 0);
+        assert_eq!(b.right_trigger_vk, 0x01);
+        assert_eq!(b.left_trigger_vk, 0x02);
+        assert_eq!(b.move_up, b'W');
     }
 
     #[test]
